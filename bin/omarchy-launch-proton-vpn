@@ -1,0 +1,18 @@
+#!/bin/bash
+
+# omarchy:summary=Show the current Proton VPN connection in a floating terminal
+
+set -euo pipefail
+
+if ! omarchy-cmd-present proton; then
+  echo "Proton Suite is not available. Install it with: omarchy install service proton suite" >&2
+  exit 1
+fi
+
+vpn_help=$(timeout 15s proton vpn connections get --help 2>/dev/null || true)
+if [[ $vpn_help != *"proton vpn connections get [flags]"* ]]; then
+  echo "This proton CLI does not include Proton VPN support. Update proton-cli-bin, then reinstall Proton Suite." >&2
+  exit 1
+fi
+
+exec omarchy-launch-floating-terminal-with-presentation "proton vpn connections get"

@@ -1,0 +1,18 @@
+#!/bin/bash
+
+# omarchy:summary=Show the Proton Mail Bridge service in a floating terminal
+
+set -euo pipefail
+
+if ! omarchy-cmd-present proton; then
+  echo "Proton Suite is not available. Install it with: omarchy install service proton suite" >&2
+  exit 1
+fi
+
+bridge_help=$(timeout 15s proton bridge service get --help 2>/dev/null || true)
+if [[ $bridge_help != *"proton bridge service get [flags]"* ]]; then
+  echo "This proton CLI does not include Proton Mail Bridge support. Update proton-cli-bin, then reinstall Proton Suite." >&2
+  exit 1
+fi
+
+exec omarchy-launch-floating-terminal-with-presentation "proton bridge service get"

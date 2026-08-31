@@ -1,0 +1,466 @@
+#!/bin/bash
+
+# omarchy:summary=Remove Omarchy-managed Proton Suite integration, optionally purging all Proton data.
+# omarchy:args=[--purge] [--yes]
+# omarchy:examples=omarchy remove service proton suite --purge
+# omarchy:requires-sudo=true
+
+set -euo pipefail
+
+OWNABLE_PACKAGES=(proton-cli-bin proton-vpn-cli protonmail-bridge)
+ARTIFACT_IDS=(bridge-unit mail-launcher bridge-launcher calendar-launcher pass-launcher drive-launcher vpn-launcher)
+
+CONFIG_HOME=${XDG_CONFIG_HOME:-$HOME/.config}
+CACHE_HOME=${XDG_CACHE_HOME:-$HOME/.cache}
+DATA_HOME=${XDG_DATA_HOME:-$HOME/.local/share}
+STATE_HOME=${XDG_STATE_HOME:-$HOME/.local/state}
+STATE_DIR="$STATE_HOME/omarchy/proton-suite"
+MANIFEST="$STATE_DIR/manifest"
+
+PURGE=false
+ASSUME_YES=false
+MANIFEST_STATUS=
+MANIFEST_PRESENT=false
+declare -A OWNED_ARTIFACT_HASH=()
+declare -A OWNED_PACKAGE=()
+VPN_CONNECTION_UUIDS=()
+PURGE_TARGETS=()
+
+usage() {
+  echo "Usage: omarchy remove service proton suite [--purge] [--yes]" >&2
+}
+
+while (( $# > 0 )); do
+  case "$1" in
+  --purge) PURGE=true ;;
+  --yes) ASSUME_YES=true ;;
+  -h | --help)
+    usage
+    exit 0
+    ;;
+  *)
+    usage
+    exit 2
+    ;;
+  esac
+  shift
+done
+
+artifact_path() {
+  case "$1" in
+  bridge-unit) printf '%s\n' "$CONFIG_HOME/systemd/user/proton-cli-bridge.service" ;;
+  mail-launcher) printf '%s\n' "$DATA_HOME/applications/omarchy-proton-mail.desktop" ;;
+  bridge-launcher) printf '%s\n' "$DATA_HOME/applications/omarchy-proton-bridge.desktop" ;;
+  calendar-launcher) printf '%s\n' "$DATA_HOME/applications/omarchy-proton-calendar.desktop" ;;
+  pass-launcher) printf '%s\n' "$DATA_HOME/applications/omarchy-proton-pass.desktop" ;;
+  drive-launcher) printf '%s\n' "$DATA_HOME/applications/omarchy-proton-drive.desktop" ;;
+  vpn-launcher) printf '%s\n' "$DATA_HOME/applications/omarchy-proton-vpn.desktop" ;;
+  *) return 1 ;;
+  esac
+}
+
+valid_package() {
+  case "$1" in
+  proton-cli-bin | proton-vpn-cli | protonmail-bridge) return 0 ;;
+  *) return 1 ;;
+  esac
+}
+
+load_manifest() {
+  local kind first=1 id value extra seen_status=0
+
+  if [[ ! -e $MANIFEST && ! -L $MANIFEST ]]; then
+    return 0
+  fi
+  if [[ ! -f $MANIFEST || -L $MANIFEST ]]; then
+    echo "Proton Suite ownership manifest is not a regular file; refusing to remove managed files." >&2
+    exit 1
+  fi
+
+  MANIFEST_PRESENT=true
+  while IFS=$'\t' read -r kind id value extra || [[ -n ${kind:-}${id:-}${value:-}${extra:-} ]]; do
+    if (( first )); then
+      first=0
+      if [[ $kind != "version" || $id != "1" || -n ${value:-}${extra:-} ]]; then
+        echo "Proton Suite ownership manifest is invalid; refusing to remove managed files." >&2
+        exit 1
+      fi
+      continue
+    fi
+
+    case "$kind" in
+    status)
+      if (( seen_status )) || [[ $id != "installing" && $id != "installed" ]] || [[ -n ${value:-}${extra:-} ]]; then
+        echo "Proton Suite ownership manifest has an invalid status." >&2
+        exit 1
+      fi
+      seen_status=1
+      MANIFEST_STATUS=$id
+      ;;
+    artifact)
+      if ! artifact_path "$id" >/dev/null || [[ ! ${value:-} =~ ^[[:xdigit:]]{64}$ || -n ${extra:-} || -n ${OWNED_ARTIFACT_HASH[$id]:-} ]]; then
+        echo "Proton Suite ownership manifest is invalid; refusing to remove managed files." >&2
+        exit 1
+      fi
+      OWNED_ARTIFACT_HASH[$id]=${value,,}
+      ;;
+    package)
+      if ! valid_package "$id" || [[ -n ${value:-}${extra:-} || -n ${OWNED_PACKAGE[$id]:-} ]]; then
+        echo "Proton Suite ownership manifest is invalid; refusing to remove packages." >&2
+        exit 1
+      fi
+      OWNED_PACKAGE[$id]=1
+      ;;
+    *)
+      echo "Proton Suite ownership manifest is invalid; refusing to continue." >&2
+      exit 1
+      ;;
+    esac
+  done <"$MANIFEST"
+
+  if (( first || ! seen_status )); then
+    echo "Proton Suite ownership manifest is incomplete; refusing to continue." >&2
+    exit 1
+  fi
+}
+
+normalize_root() {
+  local root=$1
+
+  root=$(realpath -m -- "$root")
+  if [[ $root != /* || $root == "/" ]]; then
+    echo "Refusing unsafe Proton data root: $root" >&2
+    exit 1
+  fi
+  printf '%s\n' "$root"
+}
+
+validate_purge_target() {
+  local root=$1 target=$2 resolved
+
+  resolved=$(realpath -m -- "$target")
+  if [[ $resolved != "$root/"* || $resolved == "$root" ]]; then
+    echo "Refusing unsafe Proton purge target: $target" >&2
+    exit 1
+  fi
+}
+
+preflight_purge_paths() {
+  local target
+  local -a roots
+
+  PURGE_TARGETS=(
+    "$CONFIG_HOME/proton-cli"
+    "$CACHE_HOME/proton-cli"
+    "$CONFIG_HOME/protonmail/bridge-v3"
+    "$CACHE_HOME/protonmail/bridge-v3"
+    "$DATA_HOME/protonmail/bridge-v3"
+    "$CONFIG_HOME/Proton/VPN"
+    "$CACHE_HOME/Proton/VPN"
+  )
+  roots=(
+    "$CONFIG_HOME" "$CACHE_HOME" "$CONFIG_HOME" "$CACHE_HOME" "$DATA_HOME" "$CONFIG_HOME" "$CACHE_HOME"
+  )
+
+  for index in "${!PURGE_TARGETS[@]}"; do
+    validate_purge_target "${roots[$index]}" "${PURGE_TARGETS[$index]}"
+  done
+
+  # Recheck immediately before deletion too. The manifest is an accident guard,
+  # not a defense against another process racing these user-owned directories.
+  for target in "${PURGE_TARGETS[@]}"; do
+    [[ $target == /* ]] || exit 1
+  done
+}
+
+confirm_removal() {
+  if $ASSUME_YES; then
+    return 0
+  fi
+  if [[ ! -t 0 ]]; then
+    echo "Proton Suite removal requires confirmation. Run it in an interactive terminal or pass --yes." >&2
+    exit 2
+  fi
+  if ! gum confirm --default=false "Remove Omarchy-managed Proton Suite packages and disconnect Proton VPN?"; then
+    echo "Proton Suite removal cancelled." >&2
+    exit 1
+  fi
+}
+
+confirm_purge() {
+  if $ASSUME_YES; then
+    return 0
+  fi
+  if [[ ! -t 0 ]]; then
+    echo "Proton Suite purge requires confirmation. Run it in an interactive terminal or pass --yes." >&2
+    exit 2
+  fi
+  if ! gum confirm --default=false "Purge every proton-cli session, Bridge account and cache, VPN setting, and Proton SSO keyring session?"; then
+    echo "Proton Suite purge cancelled." >&2
+    exit 1
+  fi
+}
+
+preflight_bridge_keychain() {
+  local settings="$CONFIG_HOME/protonmail/bridge-v3/keychain.json"
+  local helper
+
+  [[ -e $settings || -L $settings ]] || return 0
+  if [[ ! -f $settings ]]; then
+    echo "Cannot verify the Proton Mail Bridge keychain helper; no Proton files were removed." >&2
+    exit 1
+  fi
+  if ! helper=$(jq -er 'if type == "object" and ((.Helper // "") | type) == "string" then (.Helper // "") else error("invalid helper") end' "$settings" 2>/dev/null); then
+    echo "Proton Mail Bridge keychain settings are malformed; no Proton files were removed." >&2
+    exit 1
+  fi
+  case "$helper" in
+  "" | secret-service | secret-service-dbus) ;;
+  pass-app)
+    echo "Proton Mail Bridge uses pass-app; remove its Bridge vault entry manually or switch Bridge to Secret Service before purging." >&2
+    echo "No Proton files were removed." >&2
+    exit 1
+    ;;
+  *)
+    echo "Unknown Proton Mail Bridge keychain helper '$helper'; no Proton files were removed." >&2
+    exit 1
+    ;;
+  esac
+}
+
+selector_has_match() {
+  local status
+
+  if secret-tool search --all --unlock -- "$@" >/dev/null 2>&1; then
+    return 0
+  else
+    status=$?
+  fi
+  if (( status == 1 )); then
+    return 1
+  fi
+  return 2
+}
+
+preflight_keyring() {
+  local probe="omarchy-proton-suite-purge-$$" status
+
+  if omarchy-cmd-missing secret-tool; then
+    echo "Cannot purge Proton data because Secret Service support is unavailable." >&2
+    exit 1
+  fi
+
+  cleanup_keyring_probe() {
+    secret-tool clear -- application omarchy credential "$probe" >/dev/null 2>&1 || true
+  }
+  trap cleanup_keyring_probe EXIT
+
+  if ! printf 'preflight' | secret-tool store --label='Omarchy Proton Suite purge preflight' -- application omarchy credential "$probe" >/dev/null 2>&1; then
+    echo "Cannot unlock or write the Secret Service collection; no Proton files were removed." >&2
+    exit 1
+  fi
+  if ! secret-tool clear -- application omarchy credential "$probe" >/dev/null 2>&1; then
+    echo "Cannot delete from the Secret Service collection; no Proton files were removed." >&2
+    exit 1
+  fi
+  trap - EXIT
+
+  CLI_SECRET_MATCH=false
+  BRIDGE_SECRET_MATCH=false
+  VPN_SECRET_MATCH=false
+
+  if selector_has_match application proton-cli credential bridge-mail; then
+    CLI_SECRET_MATCH=true
+  else
+    status=$?
+    if (( status != 1 )); then
+      echo "Cannot inspect proton-cli credentials; no Proton files were removed." >&2
+      exit 1
+    fi
+  fi
+
+  if selector_has_match label 'Proton Mail Bridge Credentials' server protonmail/bridge-v3/users/bridge-vault-key username bridge-vault-key; then
+    BRIDGE_SECRET_MATCH=true
+  else
+    status=$?
+    if (( status != 1 )); then
+      echo "Cannot inspect Proton Mail Bridge credentials; no Proton files were removed." >&2
+      exit 1
+    fi
+  fi
+
+  if selector_has_match service Proton; then
+    VPN_SECRET_MATCH=true
+  else
+    status=$?
+    if (( status != 1 )); then
+      echo "Cannot inspect Proton SSO credentials; no Proton files were removed." >&2
+      exit 1
+    fi
+  fi
+}
+
+clear_keyring() {
+  if $CLI_SECRET_MATCH && ! secret-tool clear -- application proton-cli credential bridge-mail >/dev/null 2>&1; then
+    echo "Could not delete proton-cli Bridge credentials. Disk state remains; credentials cleared before this failure may already be gone." >&2
+    exit 1
+  fi
+  if $BRIDGE_SECRET_MATCH && ! secret-tool clear -- label 'Proton Mail Bridge Credentials' server protonmail/bridge-v3/users/bridge-vault-key username bridge-vault-key >/dev/null 2>&1; then
+    echo "Could not delete Proton Mail Bridge credentials. Disk state remains; credentials cleared before this failure may already be gone." >&2
+    exit 1
+  fi
+  # The official VPN client stores an account index and dynamic account items
+  # under this service. A separately confirmed purge intentionally clears that
+  # complete Proton SSO service scope instead of guessing account-name keys.
+  if $VPN_SECRET_MATCH && ! secret-tool clear -- service Proton >/dev/null 2>&1; then
+    echo "Could not delete Proton SSO credentials. Disk state remains; credentials cleared before this failure may already be gone." >&2
+    exit 1
+  fi
+}
+
+collect_vpn_connections() {
+  local connections uuid name remainder
+
+  if ! connections=$(nmcli -t --escape yes -f UUID,NAME connection show 2>/dev/null); then
+    echo "Could not inspect NetworkManager connections; Proton Suite was not removed." >&2
+    exit 1
+  fi
+  while IFS=: read -r uuid name remainder; do
+    [[ $name == pvpn-* ]] || continue
+    if [[ ! $uuid =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ]]; then
+      echo "Refusing malformed Proton VPN NetworkManager UUID." >&2
+      exit 1
+    fi
+    VPN_CONNECTION_UUIDS+=("$uuid")
+  done <<<"$connections"
+}
+
+disconnect_vpn() {
+  local help
+
+  if help=$(timeout 15s proton vpn connections get --help 2>/dev/null) && grep -Fq 'proton vpn connections get [flags]' <<<"$help"; then
+    timeout 60s proton vpn connections disconnect --yes >/dev/null 2>&1 || true
+  fi
+}
+
+remove_vpn_connections() {
+  local uuid
+
+  for uuid in "${VPN_CONNECTION_UUIDS[@]}"; do
+    nmcli connection down uuid "$uuid" >/dev/null 2>&1 || true
+    if ! nmcli connection delete uuid "$uuid" >/dev/null; then
+      echo "Could not remove Proton VPN NetworkManager connection $uuid." >&2
+      exit 1
+    fi
+  done
+}
+
+artifact_matches_manifest() {
+  local id=$1 path actual
+
+  path=$(artifact_path "$id")
+  [[ -e $path || -L $path ]] || return 1
+  [[ -f $path && ! -L $path ]] || return 1
+  actual=$(sha256sum "$path" | cut -d' ' -f1)
+  [[ $actual == "${OWNED_ARTIFACT_HASH[$id]}" ]]
+}
+
+remove_owned_artifacts() {
+  local id path removed_unit=false
+
+  if [[ -n ${OWNED_ARTIFACT_HASH[bridge-unit]:-} ]]; then
+    systemctl --user disable --now proton-cli-bridge.service >/dev/null 2>&1 || true
+  fi
+
+  for id in "${ARTIFACT_IDS[@]}"; do
+    [[ -n ${OWNED_ARTIFACT_HASH[$id]:-} ]] || continue
+    path=$(artifact_path "$id")
+    if [[ ! -e $path && ! -L $path ]]; then
+      continue
+    fi
+    if artifact_matches_manifest "$id"; then
+      rm -f -- "$path"
+      [[ $id == "bridge-unit" ]] && removed_unit=true
+    else
+      echo "Keeping modified Proton Suite artifact: $path" >&2
+    fi
+  done
+
+  if $removed_unit; then
+    systemctl --user daemon-reload
+  fi
+  if omarchy-cmd-present update-desktop-database; then
+    update-desktop-database "$DATA_HOME/applications" >/dev/null 2>&1 || true
+  fi
+}
+
+remove_owned_packages() {
+  local packages=() package
+
+  for package in "${OWNABLE_PACKAGES[@]}"; do
+    if [[ -n ${OWNED_PACKAGE[$package]:-} ]]; then
+      packages+=("$package")
+    fi
+  done
+  if (( ${#packages[@]} > 0 )); then
+    omarchy-pkg-drop "${packages[@]}"
+  fi
+}
+
+purge_files() {
+  local target
+
+  preflight_purge_paths
+  for target in "${PURGE_TARGETS[@]}"; do
+    rm -rf -- "$target"
+  done
+}
+
+CONFIG_HOME=$(normalize_root "$CONFIG_HOME")
+CACHE_HOME=$(normalize_root "$CACHE_HOME")
+DATA_HOME=$(normalize_root "$DATA_HOME")
+STATE_HOME=$(normalize_root "$STATE_HOME")
+STATE_DIR="$STATE_HOME/omarchy/proton-suite"
+MANIFEST="$STATE_DIR/manifest"
+
+load_manifest
+
+if ! $MANIFEST_PRESENT && ! $PURGE; then
+  echo "No Omarchy-managed Proton Suite installation was found."
+  exit 0
+fi
+
+confirm_removal
+if $PURGE; then
+  confirm_purge
+  preflight_purge_paths
+  preflight_bridge_keychain
+  preflight_keyring
+fi
+
+collect_vpn_connections
+disconnect_vpn
+if $PURGE; then
+  clear_keyring
+fi
+remove_vpn_connections
+if $MANIFEST_PRESENT; then
+  remove_owned_artifacts
+  remove_owned_packages
+fi
+if $PURGE; then
+  purge_files
+fi
+
+if $MANIFEST_PRESENT; then
+  rm -f -- "$MANIFEST"
+  rmdir --ignore-fail-on-non-empty "$STATE_DIR" 2>/dev/null || true
+  rmdir --ignore-fail-on-non-empty "$(dirname "$STATE_DIR")" 2>/dev/null || true
+fi
+
+echo ""
+if $PURGE; then
+  echo "Proton Suite has been removed and its local accounts, sessions, caches, settings, and keyring credentials were purged."
+else
+  echo "Proton Suite has been removed. Accounts, sessions, caches, settings, and keyring credentials were preserved."
+fi

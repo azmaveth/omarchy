@@ -1,0 +1,359 @@
+#!/bin/bash
+
+# omarchy:summary=Install Proton CLI, VPN, Mail Bridge, and Proton Suite launchers.
+# omarchy:requires-sudo=true
+
+set -euo pipefail
+
+PACKAGES=(proton-cli-bin proton-vpn-cli protonmail-bridge gnome-keyring libsecret)
+OWNABLE_PACKAGES=(proton-cli-bin proton-vpn-cli protonmail-bridge)
+ARTIFACT_IDS=(bridge-unit mail-launcher bridge-launcher calendar-launcher pass-launcher drive-launcher vpn-launcher)
+
+normalize_user_root() {
+  local root
+
+  root=$(realpath -m -- "$1")
+  if [[ $root != /* || $root == "/" ]]; then
+    echo "Refusing unsafe Proton Suite user-data root: $root" >&2
+    exit 1
+  fi
+  printf '%s\n' "$root"
+}
+
+CONFIG_HOME=$(normalize_user_root "${XDG_CONFIG_HOME:-$HOME/.config}")
+DATA_HOME=$(normalize_user_root "${XDG_DATA_HOME:-$HOME/.local/share}")
+STATE_HOME=$(normalize_user_root "${XDG_STATE_HOME:-$HOME/.local/state}")
+STATE_DIR="$STATE_HOME/omarchy/proton-suite"
+MANIFEST="$STATE_DIR/manifest"
+
+declare -A OWNED_ARTIFACT_HASH=()
+declare -A OWNED_PACKAGE=()
+declare -A SKIPPED_ARTIFACT=()
+MANIFEST_STATUS=installing
+
+artifact_path() {
+  case "$1" in
+  bridge-unit) printf '%s\n' "$CONFIG_HOME/systemd/user/proton-cli-bridge.service" ;;
+  mail-launcher) printf '%s\n' "$DATA_HOME/applications/omarchy-proton-mail.desktop" ;;
+  bridge-launcher) printf '%s\n' "$DATA_HOME/applications/omarchy-proton-bridge.desktop" ;;
+  calendar-launcher) printf '%s\n' "$DATA_HOME/applications/omarchy-proton-calendar.desktop" ;;
+  pass-launcher) printf '%s\n' "$DATA_HOME/applications/omarchy-proton-pass.desktop" ;;
+  drive-launcher) printf '%s\n' "$DATA_HOME/applications/omarchy-proton-drive.desktop" ;;
+  vpn-launcher) printf '%s\n' "$DATA_HOME/applications/omarchy-proton-vpn.desktop" ;;
+  *) return 1 ;;
+  esac
+}
+
+artifact_mode() {
+  if [[ $1 == "bridge-unit" ]]; then
+    printf '0644\n'
+  else
+    printf '0755\n'
+  fi
+}
+
+artifact_content() {
+  case "$1" in
+  bridge-unit)
+    cat <<'EOF'
+[Unit]
+Description=Proton Mail Bridge for proton-cli
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/protonmail-bridge-core --noninteractive
+Restart=always
+KillMode=process
+PrivateTmp=true
+ProtectSystem=full
+NoNewPrivileges=true
+ProtectControlGroups=true
+ProtectKernelTunables=true
+RestrictNamespaces=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=default.target
+EOF
+    ;;
+  mail-launcher)
+    cat <<'EOF'
+[Desktop Entry]
+Version=1.0
+Name=Proton Mail
+Comment=Open Proton Mail
+Exec=omarchy-launch-webapp https://mail.proton.me/
+Terminal=false
+Type=Application
+Icon=mail-unread
+StartupNotify=true
+Categories=Network;Email;
+EOF
+    ;;
+  bridge-launcher)
+    cat <<'EOF'
+[Desktop Entry]
+Version=1.0
+Name=Proton Mail Bridge
+Comment=Show Proton Mail Bridge service status
+Exec=omarchy-launch-proton-bridge
+Terminal=false
+Type=Application
+Icon=network-server
+StartupNotify=true
+Categories=Network;Email;
+EOF
+    ;;
+  calendar-launcher)
+    cat <<'EOF'
+[Desktop Entry]
+Version=1.0
+Name=Proton Calendar
+Comment=Open Proton Calendar
+Exec=omarchy-launch-webapp https://calendar.proton.me/
+Terminal=false
+Type=Application
+Icon=x-office-calendar
+StartupNotify=true
+Categories=Office;Calendar;
+EOF
+    ;;
+  pass-launcher)
+    cat <<'EOF'
+[Desktop Entry]
+Version=1.0
+Name=Proton Pass
+Comment=Open Proton Pass
+Exec=omarchy-launch-webapp https://pass.proton.me/
+Terminal=false
+Type=Application
+Icon=dialog-password
+StartupNotify=true
+Categories=Utility;Security;
+EOF
+    ;;
+  drive-launcher)
+    cat <<'EOF'
+[Desktop Entry]
+Version=1.0
+Name=Proton Drive
+Comment=Open Proton Drive
+Exec=omarchy-launch-webapp https://drive.proton.me/
+Terminal=false
+Type=Application
+Icon=folder-remote
+StartupNotify=true
+Categories=Network;FileTransfer;
+EOF
+    ;;
+  vpn-launcher)
+    cat <<'EOF'
+[Desktop Entry]
+Version=1.0
+Name=Proton VPN
+Comment=Manage Proton VPN in a terminal
+Exec=omarchy-launch-proton-vpn
+Terminal=false
+Type=Application
+Icon=network-vpn
+StartupNotify=true
+Categories=Network;Security;
+EOF
+    ;;
+  *) return 1 ;;
+  esac
+}
+
+valid_package() {
+  case "$1" in
+  proton-cli-bin | proton-vpn-cli | protonmail-bridge) return 0 ;;
+  *) return 1 ;;
+  esac
+}
+
+load_manifest() {
+  local kind first=1 id value extra seen_status=0
+
+  if [[ ! -e $MANIFEST && ! -L $MANIFEST ]]; then
+    return 0
+  fi
+  if [[ ! -f $MANIFEST || -L $MANIFEST ]]; then
+    echo "Proton Suite ownership manifest is not a regular file; refusing to continue." >&2
+    exit 1
+  fi
+  while IFS=$'\t' read -r kind id value extra || [[ -n ${kind:-}${id:-}${value:-}${extra:-} ]]; do
+    if (( first )); then
+      first=0
+      if [[ $kind != "version" || $id != "1" || -n ${value:-}${extra:-} ]]; then
+        echo "Proton Suite ownership manifest is invalid; refusing to overwrite managed files." >&2
+        exit 1
+      fi
+      continue
+    fi
+
+    case "$kind" in
+    status)
+      if (( seen_status )) || [[ $id != "installing" && $id != "installed" ]] || [[ -n ${value:-}${extra:-} ]]; then
+        echo "Proton Suite ownership manifest has an invalid status." >&2
+        exit 1
+      fi
+      seen_status=1
+      MANIFEST_STATUS=$id
+      ;;
+    artifact)
+      if ! artifact_path "$id" >/dev/null || [[ ! ${value:-} =~ ^[[:xdigit:]]{64}$ || -n ${extra:-} || -n ${OWNED_ARTIFACT_HASH[$id]:-} ]]; then
+        echo "Proton Suite ownership manifest is invalid; refusing to overwrite managed files." >&2
+        exit 1
+      fi
+      OWNED_ARTIFACT_HASH[$id]=${value,,}
+      ;;
+    package)
+      if ! valid_package "$id" || [[ -n ${value:-}${extra:-} || -n ${OWNED_PACKAGE[$id]:-} ]]; then
+        echo "Proton Suite ownership manifest is invalid; refusing to change packages." >&2
+        exit 1
+      fi
+      OWNED_PACKAGE[$id]=1
+      ;;
+    *)
+      echo "Proton Suite ownership manifest is invalid; refusing to continue." >&2
+      exit 1
+      ;;
+    esac
+  done <"$MANIFEST"
+
+  if (( first )); then
+    echo "Proton Suite ownership manifest is empty; refusing to continue." >&2
+    exit 1
+  fi
+  if (( ! seen_status )); then
+    echo "Proton Suite ownership manifest has no status; refusing to continue." >&2
+    exit 1
+  fi
+}
+
+write_manifest() {
+  local stage id
+
+  mkdir -p "$STATE_DIR"
+  chmod 0700 "$STATE_DIR"
+  stage=$(mktemp "$STATE_DIR/manifest.XXXXXX")
+  chmod 0600 "$stage"
+  printf 'version\t1\n' >"$stage"
+  printf 'status\t%s\n' "$MANIFEST_STATUS" >>"$stage"
+  for id in "${ARTIFACT_IDS[@]}"; do
+    if [[ -n ${OWNED_ARTIFACT_HASH[$id]:-} ]]; then
+      printf 'artifact\t%s\t%s\n' "$id" "${OWNED_ARTIFACT_HASH[$id]}" >>"$stage"
+    fi
+  done
+  for id in "${OWNABLE_PACKAGES[@]}"; do
+    if [[ -n ${OWNED_PACKAGE[$id]:-} ]]; then
+      printf 'package\t%s\n' "$id" >>"$stage"
+    fi
+  done
+  mv -f "$stage" "$MANIFEST"
+}
+
+preflight_artifacts() {
+  local id path recorded actual
+
+  for id in "${ARTIFACT_IDS[@]}"; do
+    path=$(artifact_path "$id")
+    [[ -e $path || -L $path ]] || continue
+    recorded=${OWNED_ARTIFACT_HASH[$id]:-}
+    if [[ -z $recorded ]]; then
+      if [[ $id == "bridge-unit" ]]; then
+        echo "Refusing to replace pre-existing Bridge unit: $path" >&2
+        exit 1
+      fi
+      SKIPPED_ARTIFACT[$id]=1
+      echo "Keeping pre-existing launcher: $path"
+      continue
+    fi
+    if [[ ! -f $path || -L $path ]]; then
+      echo "Managed Proton Suite artifact is no longer a regular file: $path" >&2
+      exit 1
+    fi
+    actual=$(sha256sum "$path" | cut -d' ' -f1)
+    if [[ $actual != "$recorded" ]]; then
+      echo "Managed Proton Suite artifact was modified; refusing to overwrite it: $path" >&2
+      exit 1
+    fi
+  done
+}
+
+verify_proton_capabilities() {
+  local vpn_help bridge_help
+
+  if ! vpn_help=$(timeout 15s proton vpn connections get --help 2>&1); then
+    echo "Installed proton-cli cannot open Proton VPN help." >&2
+    echo "Update proton-cli-bin to a release that provides both VPN and Bridge command trees, then retry." >&2
+    return 1
+  fi
+  if ! grep -Fq 'proton vpn connections get [flags]' <<<"$vpn_help"; then
+    echo "Installed proton-cli does not provide the required Proton VPN command tree." >&2
+    echo "Update proton-cli-bin to a release that provides both VPN and Bridge command trees, then retry." >&2
+    return 1
+  fi
+
+  if ! bridge_help=$(timeout 15s proton bridge service get --help 2>&1); then
+    echo "Installed proton-cli cannot open Proton Mail Bridge help." >&2
+    echo "Update proton-cli-bin to a release that provides both VPN and Bridge command trees, then retry." >&2
+    return 1
+  fi
+  if ! grep -Fq 'proton bridge service get [flags]' <<<"$bridge_help"; then
+    echo "Installed proton-cli does not provide the required Proton Mail Bridge command tree." >&2
+    echo "Update proton-cli-bin to a release that provides both VPN and Bridge command trees, then retry." >&2
+    return 1
+  fi
+}
+
+install_artifact() {
+  local id=$1 path mode stage hash
+
+  [[ -z ${SKIPPED_ARTIFACT[$id]:-} ]] || return 0
+  path=$(artifact_path "$id")
+  mode=$(artifact_mode "$id")
+  mkdir -p "$(dirname "$path")"
+  stage=$(mktemp "$(dirname "$path")/.proton-suite.XXXXXX")
+  artifact_content "$id" >"$stage"
+  chmod "$mode" "$stage"
+  hash=$(sha256sum "$stage" | cut -d' ' -f1)
+  mv -f "$stage" "$path"
+  OWNED_ARTIFACT_HASH[$id]=$hash
+  write_manifest
+}
+
+load_manifest
+preflight_artifacts
+
+for package in "${OWNABLE_PACKAGES[@]}"; do
+  if [[ -z ${OWNED_PACKAGE[$package]:-} ]] && ! omarchy-pkg-present "$package"; then
+    OWNED_PACKAGE[$package]=1
+  fi
+done
+
+# Persist package ownership before installation so an interrupted package
+# transaction can still be reversed without touching packages that predated it.
+MANIFEST_STATUS=installing
+write_manifest
+
+echo "Installing Proton Suite packages..."
+omarchy-pkg-add "${PACKAGES[@]}"
+verify_proton_capabilities
+
+for artifact in "${ARTIFACT_IDS[@]}"; do
+  install_artifact "$artifact"
+done
+
+systemctl --user daemon-reload
+if omarchy-cmd-present update-desktop-database; then
+  update-desktop-database "$DATA_HOME/applications" >/dev/null 2>&1 || true
+fi
+
+MANIFEST_STATUS=installed
+write_manifest
+
+echo ""
+echo "Proton Suite has been installed. Bridge remains disabled until you configure an account and enable it explicitly."

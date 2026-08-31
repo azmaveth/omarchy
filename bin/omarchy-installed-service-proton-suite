@@ -1,0 +1,61 @@
+#!/bin/bash
+
+# omarchy:summary=Check whether the Omarchy-managed Proton Suite integration is installed
+# omarchy:hidden=true
+
+set -euo pipefail
+
+STATE_HOME=${XDG_STATE_HOME:-$HOME/.local/state}
+MANIFEST="$STATE_HOME/omarchy/proton-suite/manifest"
+
+valid_artifact() {
+  case "$1" in
+  bridge-unit | mail-launcher | bridge-launcher | calendar-launcher | pass-launcher | drive-launcher | vpn-launcher) return 0 ;;
+  *) return 1 ;;
+  esac
+}
+
+valid_package() {
+  case "$1" in
+  proton-cli-bin | proton-vpn-cli | protonmail-bridge) return 0 ;;
+  *) return 1 ;;
+  esac
+}
+
+[[ -f $MANIFEST && ! -L $MANIFEST ]] || exit 1
+
+first=1
+seen_status=0
+seen_record=0
+declare -A seen_artifact=()
+declare -A seen_package=()
+while IFS=$'\t' read -r kind id value extra || [[ -n ${kind:-}${id:-}${value:-}${extra:-} ]]; do
+  if (( first )); then
+    first=0
+    [[ $kind == "version" && $id == "1" && -z ${value:-}${extra:-} ]] || exit 1
+    continue
+  fi
+
+  case "$kind" in
+  status)
+    (( seen_status == 0 )) || exit 1
+    [[ $id == "installed" && -z ${value:-}${extra:-} ]] || exit 1
+    seen_status=1
+    ;;
+  artifact)
+    valid_artifact "$id" || exit 1
+    [[ ${value:-} =~ ^[[:xdigit:]]{64}$ && -z ${extra:-} && -z ${seen_artifact[$id]:-} ]] || exit 1
+    seen_artifact[$id]=1
+    seen_record=1
+    ;;
+  package)
+    valid_package "$id" || exit 1
+    [[ -z ${value:-}${extra:-} && -z ${seen_package[$id]:-} ]] || exit 1
+    seen_package[$id]=1
+    seen_record=1
+    ;;
+  *) exit 1 ;;
+  esac
+done <"$MANIFEST"
+
+(( first == 0 && seen_status == 1 && seen_record == 1 ))
