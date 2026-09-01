@@ -8,7 +8,9 @@
 set -euo pipefail
 
 OWNABLE_PACKAGES=(proton-cli-bin proton-vpn-cli protonmail-bridge)
-ARTIFACT_IDS=(bridge-unit mail-launcher bridge-launcher calendar-launcher pass-launcher drive-launcher vpn-launcher)
+ARTIFACT_IDS=(mail-launcher calendar-launcher pass-launcher drive-launcher vpn-launcher)
+LEGACY_ARTIFACT_IDS=(bridge-unit bridge-launcher)
+MANIFEST_ARTIFACT_IDS=("${ARTIFACT_IDS[@]}" "${LEGACY_ARTIFACT_IDS[@]}")
 
 CONFIG_HOME=${XDG_CONFIG_HOME:-$HOME/.config}
 CACHE_HOME=${XDG_CACHE_HOME:-$HOME/.cache}
@@ -335,6 +337,10 @@ collect_vpn_connections() {
   done <<<"$connections"
 }
 
+should_clean_vpn_runtime() {
+  $PURGE || [[ -n ${OWNED_PACKAGE[proton-vpn-cli]:-} ]]
+}
+
 disconnect_vpn() {
   local help
 
@@ -366,31 +372,66 @@ artifact_matches_manifest() {
 }
 
 remove_owned_artifacts() {
-  local id path removed_unit=false
+  local id path reload_units=false
 
-  if [[ -n ${OWNED_ARTIFACT_HASH[bridge-unit]:-} ]]; then
-    systemctl --user disable --now proton-cli-bridge.service >/dev/null 2>&1 || true
-  fi
-
-  for id in "${ARTIFACT_IDS[@]}"; do
+  for id in "${MANIFEST_ARTIFACT_IDS[@]}"; do
     [[ -n ${OWNED_ARTIFACT_HASH[$id]:-} ]] || continue
     path=$(artifact_path "$id")
     if [[ ! -e $path && ! -L $path ]]; then
+      [[ $id != "bridge-unit" ]] || reload_units=true
       continue
     fi
     if artifact_matches_manifest "$id"; then
       rm -f -- "$path"
-      [[ $id == "bridge-unit" ]] && removed_unit=true
+      [[ $id != "bridge-unit" ]] || reload_units=true
     else
       echo "Keeping modified Proton Suite artifact: $path" >&2
     fi
   done
 
-  if $removed_unit; then
-    systemctl --user daemon-reload
+  if $reload_units && ! systemctl --user daemon-reload; then
+    echo "Could not reload the systemd user manager after removing the legacy Bridge unit." >&2
+    return 1
   fi
   if omarchy-cmd-present update-desktop-database; then
     update-desktop-database "$DATA_HOME/applications" >/dev/null 2>&1 || true
+  fi
+}
+
+unit_is_inactive_or_missing() {
+  local unit=$1 state key value load_state= active_state=
+
+  if ! state=$(systemctl --user show "$unit" --no-pager --property=LoadState,ActiveState 2>/dev/null); then
+    return 1
+  fi
+  while IFS='=' read -r key value; do
+    case "$key" in
+    LoadState) load_state=$value ;;
+    ActiveState) active_state=$value ;;
+    esac
+  done <<<"$state"
+  [[ -n $load_state && $active_state == "inactive" ]]
+}
+
+stop_user_unit() {
+  local unit=$1 description=$2
+
+  if systemctl --user disable --now "$unit" >/dev/null 2>&1; then
+    return 0
+  fi
+  if unit_is_inactive_or_missing "$unit"; then
+    return 0
+  fi
+  echo "Could not stop $description; no packages or Proton data were removed." >&2
+  return 1
+}
+
+stop_bridge_services() {
+  if [[ -n ${OWNED_ARTIFACT_HASH[bridge-unit]:-} ]]; then
+    stop_user_unit proton-cli-bridge.service "the legacy Proton Mail Bridge user service"
+  fi
+  if $PURGE || [[ -n ${OWNED_PACKAGE[protonmail-bridge]:-} ]]; then
+    stop_user_unit protonmail-bridge.service "the packaged Proton Mail Bridge user service"
   fi
 }
 
@@ -438,14 +479,23 @@ if $PURGE; then
   preflight_keyring
 fi
 
-collect_vpn_connections
-disconnect_vpn
+if should_clean_vpn_runtime; then
+  collect_vpn_connections
+fi
+stop_bridge_services
+if $MANIFEST_PRESENT; then
+  remove_owned_artifacts
+fi
+if should_clean_vpn_runtime; then
+  disconnect_vpn
+fi
 if $PURGE; then
   clear_keyring
 fi
-remove_vpn_connections
+if should_clean_vpn_runtime; then
+  remove_vpn_connections
+fi
 if $MANIFEST_PRESENT; then
-  remove_owned_artifacts
   remove_owned_packages
 fi
 if $PURGE; then

@@ -69,6 +69,15 @@ SH
 cat >"$STUB_BIN/systemctl" <<'SH'
 #!/bin/bash
 printf 'systemctl %s\n' "$*" >>"$CALL_LOG"
+
+case "${SYSTEMCTL_MODE:-ok}:$*" in
+fail-packaged:"--user disable --now protonmail-bridge.service") exit 1 ;;
+fail-packaged:"--user show protonmail-bridge.service --no-pager --property=LoadState,ActiveState") exit 1 ;;
+inactive-packaged:"--user disable --now protonmail-bridge.service") exit 1 ;;
+inactive-packaged:"--user show protonmail-bridge.service --no-pager --property=LoadState,ActiveState")
+  printf 'LoadState=loaded\nActiveState=inactive\n'
+  ;;
+esac
 SH
 
 cat >"$STUB_BIN/update-desktop-database" <<'SH'
@@ -139,7 +148,7 @@ run_install() {
   HOME="$home" XDG_CONFIG_HOME="$home/config" XDG_CACHE_HOME="$home/cache" \
     XDG_DATA_HOME="$home/data" XDG_STATE_HOME="$home/state" \
     PATH="$test_path" CALL_LOG="$CALL_LOG" PREINSTALLED_PACKAGES="${PREINSTALLED_PACKAGES:-}" \
-    PROTON_HELP_MODE="${PROTON_HELP_MODE:-valid}" "$INSTALL"
+    PROTON_HELP_MODE="${PROTON_HELP_MODE:-valid}" SYSTEMCTL_MODE="${SYSTEMCTL_MODE:-ok}" "$INSTALL"
 }
 
 run_remove() {
@@ -151,7 +160,7 @@ run_remove() {
     PATH="$test_path" CALL_LOG="$CALL_LOG" PROTON_HELP_MODE="${PROTON_HELP_MODE:-valid}" \
     NM_CONNECTIONS="${NM_CONNECTIONS:-}" NM_LIST_STATUS="${NM_LIST_STATUS:-0}" \
     SECRET_TOOL_MODE="${SECRET_TOOL_MODE:-ok}" SECRET_MATCHES="${SECRET_MATCHES:-0}" \
-    GUM_CONFIRM="${GUM_CONFIRM:-no}" "$REMOVE" "$@"
+    SYSTEMCTL_MODE="${SYSTEMCTL_MODE:-ok}" GUM_CONFIRM="${GUM_CONFIRM:-no}" "$REMOVE" "$@"
 }
 
 run_remove_interactive() {
@@ -164,7 +173,8 @@ run_remove_interactive() {
     PATH="$test_path" CALL_LOG="$CALL_LOG" PROTON_HELP_MODE="${PROTON_HELP_MODE:-valid}" \
     NM_CONNECTIONS="${NM_CONNECTIONS:-}" NM_LIST_STATUS="${NM_LIST_STATUS:-0}" \
     SECRET_TOOL_MODE="${SECRET_TOOL_MODE:-ok}" SECRET_MATCHES="${SECRET_MATCHES:-0}" \
-    GUM_CONFIRM="${GUM_CONFIRM:-no}" script --quiet --return --command "${command:1}" /dev/null
+    SYSTEMCTL_MODE="${SYSTEMCTL_MODE:-ok}" GUM_CONFIRM="${GUM_CONFIRM:-no}" \
+    script --quiet --return --command "${command:1}" /dev/null
 }
 
 is_installed() {
@@ -184,29 +194,48 @@ reset_modes() {
   NM_LIST_STATUS=0
   SECRET_TOOL_MODE=ok
   SECRET_MATCHES=0
+  SYSTEMCTL_MODE=ok
   GUM_CONFIRM=no
   : >"$CALL_LOG"
+}
+
+write_legacy_install() {
+  local home=$1 unit launcher manifest unit_hash launcher_hash
+
+  unit="$home/config/systemd/user/proton-cli-bridge.service"
+  launcher="$home/data/applications/omarchy-proton-bridge.desktop"
+  manifest=$(manifest_for "$home")
+  mkdir -p "$(dirname "$unit")" "$(dirname "$launcher")" "$(dirname "$manifest")"
+  printf '[Service]\nExecStart=/usr/bin/protonmail-bridge-core --noninteractive\n' >"$unit"
+  printf '[Desktop Entry]\nExec=omarchy-launch-proton-bridge\n' >"$launcher"
+  unit_hash=$(sha256sum "$unit" | cut -d' ' -f1)
+  launcher_hash=$(sha256sum "$launcher" | cut -d' ' -f1)
+  {
+    printf 'version\t1\n'
+    printf 'status\tinstalled\n'
+    printf 'artifact\tbridge-unit\t%s\n' "$unit_hash"
+    printf 'artifact\tbridge-launcher\t%s\n' "$launcher_hash"
+    printf 'package\tproton-cli-bin\n'
+    printf 'package\tproton-vpn-cli\n'
+    printf 'package\tprotonmail-bridge\n'
+  } >"$manifest"
 }
 
 reset_modes
 home=$(new_home install)
 run_install "$home" >/dev/null
 manifest=$(manifest_for "$home")
-[[ -f $home/config/systemd/user/proton-cli-bridge.service ]] || fail "Proton Suite install creates the Bridge user unit"
-grep -Fx 'ExecStart=/usr/bin/protonmail-bridge-core --noninteractive' "$home/config/systemd/user/proton-cli-bridge.service" >/dev/null ||
-  fail "Bridge user unit runs the noninteractive core"
-grep -Fx 'NoNewPrivileges=true' "$home/config/systemd/user/proton-cli-bridge.service" >/dev/null ||
-  fail "Bridge user unit applies service hardening"
 [[ -f $home/data/applications/omarchy-proton-mail.desktop &&
-  -f $home/data/applications/omarchy-proton-bridge.desktop &&
   -f $home/data/applications/omarchy-proton-calendar.desktop &&
   -f $home/data/applications/omarchy-proton-pass.desktop &&
   -f $home/data/applications/omarchy-proton-drive.desktop &&
-  -f $home/data/applications/omarchy-proton-vpn.desktop ]] || fail "Proton Suite install creates all integration launchers"
+  -f $home/data/applications/omarchy-proton-vpn.desktop ]] || fail "Proton Suite install creates its web and VPN launchers"
+[[ ! -e $home/config/systemd/user/proton-cli-bridge.service ]] || fail "install does not duplicate the packaged Bridge user unit"
+[[ ! -e $home/data/applications/omarchy-proton-bridge.desktop ]] || fail "install does not duplicate the packaged Bridge desktop launcher"
 grep -Fx 'Exec=omarchy-launch-proton-vpn' "$home/data/applications/omarchy-proton-vpn.desktop" >/dev/null ||
   fail "VPN launcher uses the unified Proton VPN helper"
-grep -Fx 'Exec=omarchy-launch-proton-bridge' "$home/data/applications/omarchy-proton-bridge.desktop" >/dev/null ||
-  fail "Bridge launcher uses the unified Proton Bridge helper"
+grep -Fx 'pkg-add proton-cli-bin proton-vpn-cli protonmail-bridge' "$CALL_LOG" >/dev/null ||
+  fail "install leaves shared keyring libraries to package dependencies"
 grep -F $'status\tinstalled' "$manifest" >/dev/null || fail "successful install finalizes its ownership manifest"
 grep -F $'package\tproton-cli-bin' "$manifest" >/dev/null || fail "install records newly installed proton-cli"
 grep -F $'package\tproton-vpn-cli' "$manifest" >/dev/null || fail "install records newly installed Proton VPN"
@@ -214,12 +243,11 @@ grep -F $'package\tprotonmail-bridge' "$manifest" >/dev/null || fail "install re
 if grep -Eq $'package\t(gnome-keyring|libsecret)' "$manifest"; then
   fail "install never claims shared keyring packages"
 fi
-if grep -Eq 'systemctl .* (enable|start)' "$CALL_LOG"; then
-  fail "Proton Suite install does not start or enable Bridge"
+if grep -F 'systemctl ' "$CALL_LOG" >/dev/null; then
+  fail "Proton Suite install leaves the packaged Bridge service disabled"
 fi
-grep -Fx 'systemctl --user daemon-reload' "$CALL_LOG" >/dev/null || fail "Proton Suite install reloads user units"
 is_installed "$home" || fail "installed service check accepts a finalized managed suite"
-pass "Proton Suite install owns packages and launchers without starting Bridge"
+pass "Proton Suite install relies on packaged Bridge integration without starting it"
 
 PREINSTALLED_PACKAGES='proton-cli-bin proton-vpn-cli protonmail-bridge gnome-keyring libsecret'
 run_install "$home" >/dev/null
@@ -227,16 +255,55 @@ if [[ -n $(sort "$manifest" | uniq -d) ]]; then
   fail "idempotent install keeps one ownership record per item" "$(sort "$manifest" | uniq -d)"
 fi
 (( $(grep -c -F $'package\tproton-cli-bin' "$manifest") == 1 )) || fail "idempotent install keeps original proton-cli ownership"
-(( $(grep -c -F $'artifact\tbridge-unit\t' "$manifest") == 1 )) || fail "idempotent install keeps one Bridge unit record"
-(( $(grep -c -F $'artifact\tbridge-launcher\t' "$manifest") == 1 )) || fail "idempotent install keeps one Bridge launcher record"
+(( $(grep -c -F $'artifact\tmail-launcher\t' "$manifest") == 1 )) || fail "idempotent install keeps one Mail launcher record"
+if grep -Eq $'artifact\tbridge-(unit|launcher)\t' "$manifest"; then
+  fail "idempotent install never claims packaged Bridge artifacts"
+fi
 is_installed "$home" || fail "idempotent install remains finalized"
 pass "Proton Suite install is idempotent without expanding package ownership"
 
 reset_modes
+home=$(new_home legacy-upgrade)
+write_legacy_install "$home"
+is_installed "$home" || fail "installed service check recognizes the first Proton Suite manifest format"
+PREINSTALLED_PACKAGES='proton-cli-bin proton-vpn-cli protonmail-bridge'
+run_install "$home" >/dev/null
+manifest=$(manifest_for "$home")
+[[ ! -e $home/config/systemd/user/proton-cli-bridge.service ]] || fail "upgrade removes its unmodified legacy Bridge unit"
+[[ ! -e $home/data/applications/omarchy-proton-bridge.desktop ]] || fail "upgrade removes its unmodified legacy Bridge launcher"
+if grep -Eq $'artifact\tbridge-(unit|launcher)\t' "$manifest"; then
+  fail "upgrade drops legacy Bridge artifact ownership records"
+fi
+grep -Fx 'systemctl --user disable --now proton-cli-bridge.service' "$CALL_LOG" >/dev/null ||
+  fail "upgrade stops and disables its legacy Bridge unit"
+grep -Fx 'systemctl --user daemon-reload' "$CALL_LOG" >/dev/null ||
+  fail "upgrade reloads the user manager after removing its legacy unit"
+is_installed "$home" || fail "upgraded Proton Suite manifest remains installed"
+pass "Proton Suite install migrates its first manifest and Bridge artifacts"
+
+reset_modes
+home=$(new_home modified-legacy-upgrade)
+write_legacy_install "$home"
+printf '# user customization\n' >>"$home/config/systemd/user/proton-cli-bridge.service"
+PREINSTALLED_PACKAGES='proton-cli-bin proton-vpn-cli protonmail-bridge'
+run_install "$home" >"$TEST_TMP/modified-legacy-upgrade.out" 2>&1
+[[ -f $home/config/systemd/user/proton-cli-bridge.service ]] || fail "upgrade preserves a modified legacy Bridge unit"
+grep -F "Keeping modified legacy Proton Suite artifact: $home/config/systemd/user/proton-cli-bridge.service" "$TEST_TMP/modified-legacy-upgrade.out" >/dev/null ||
+  fail "upgrade reports a preserved modified legacy artifact"
+if grep -Eq $'artifact\tbridge-(unit|launcher)\t' "$(manifest_for "$home")"; then
+  fail "upgrade relinquishes ownership of preserved legacy artifacts"
+fi
+grep -Fx 'systemctl --user disable --now proton-cli-bridge.service' "$CALL_LOG" >/dev/null ||
+  fail "upgrade stops a modified legacy Bridge unit before relinquishing it"
+pass "Proton Suite upgrade preserves modified legacy artifacts"
+
+home="$TEST_TMP/install"
+manifest=$(manifest_for "$home")
+reset_modes
 if run_remove "$home" >"$TEST_TMP/cancelled-remove.out" 2>&1; then
   fail "noninteractive removal requires --yes"
 fi
-[[ -f $home/config/systemd/user/proton-cli-bridge.service && -f $manifest ]] ||
+[[ -f $home/data/applications/omarchy-proton-mail.desktop && -f $manifest ]] ||
   fail "noninteractive removal preserves managed files and state"
 grep -F 'Run it in an interactive terminal or pass --yes.' "$TEST_TMP/cancelled-remove.out" >/dev/null ||
   fail "noninteractive removal gives corrective --yes guidance"
@@ -246,7 +313,7 @@ pass "noninteractive Proton Suite removal never prompts"
 if run_remove_interactive "$home" >"$TEST_TMP/cancelled-interactive-remove.out" 2>&1; then
   fail "interactive normal removal requires confirmation"
 fi
-[[ -f $home/config/systemd/user/proton-cli-bridge.service && -f $manifest ]] ||
+[[ -f $home/data/applications/omarchy-proton-mail.desktop && -f $manifest ]] ||
   fail "cancelled interactive removal preserves managed files and state"
 grep -F 'gum confirm --default=false Remove Omarchy-managed Proton Suite packages and disconnect Proton VPN?' "$CALL_LOG" >/dev/null ||
   fail "normal removal asks a default-No network and package confirmation"
@@ -260,14 +327,14 @@ touch "$home/config/proton-cli/session" "$home/cache/proton-cli/cache" "$home/co
 reset_modes
 NM_CONNECTIONS=$'11111111-1111-1111-1111-111111111111:pvpn-killswitch\n22222222-2222-2222-2222-222222222222:home\n'
 run_remove "$home" --yes >/dev/null
-[[ ! -e $home/config/systemd/user/proton-cli-bridge.service ]] || fail "normal removal deletes its Bridge unit"
 [[ ! -e $home/data/applications/omarchy-proton-mail.desktop ]] || fail "normal removal deletes its launchers"
-[[ ! -e $home/data/applications/omarchy-proton-bridge.desktop ]] || fail "normal removal deletes its Bridge launcher"
 [[ -f $home/config/proton-cli/session && -f $home/cache/proton-cli/cache && -f $home/config/protonmail/bridge-v3/vault.enc ]] ||
   fail "normal removal preserves Proton accounts, sessions, and caches"
 grep -Fx 'pkg-drop proton-cli-bin proton-vpn-cli protonmail-bridge' "$CALL_LOG" >/dev/null ||
   fail "normal removal drops only proton packages installed by the integration"
 grep -Fx 'proton-disconnect' "$CALL_LOG" >/dev/null || fail "normal removal disconnects through the unified Proton CLI"
+grep -Fx 'systemctl --user disable --now protonmail-bridge.service' "$CALL_LOG" >/dev/null ||
+  fail "normal removal stops the packaged Bridge service before removing its package"
 grep -Fx 'nmcli connection delete uuid 11111111-1111-1111-1111-111111111111' "$CALL_LOG" >/dev/null ||
   fail "normal removal deletes a validated pvpn NetworkManager connection by UUID"
 if grep -F '22222222-2222-2222-2222-222222222222' "$CALL_LOG" >/dev/null; then
@@ -292,35 +359,56 @@ fi
 run_remove "$home" --yes >/dev/null
 grep -Fx 'pkg-drop proton-cli-bin proton-vpn-cli' "$CALL_LOG" >/dev/null ||
   fail "removal preserves proton packages that predated the integration"
+if grep -F 'protonmail-bridge.service' "$CALL_LOG" >/dev/null; then
+  fail "removal leaves a pre-existing Bridge package and service alone"
+fi
 pass "Proton Suite package ownership survives install and removal"
+
+reset_modes
+home=$(new_home legacy-removal)
+write_legacy_install "$home"
+run_remove "$home" --yes >/dev/null
+[[ ! -e $home/config/systemd/user/proton-cli-bridge.service ]] || fail "removal deletes its unmodified legacy Bridge unit"
+[[ ! -e $home/data/applications/omarchy-proton-bridge.desktop ]] || fail "removal deletes its unmodified legacy Bridge launcher"
+[[ ! -e $(manifest_for "$home") ]] || fail "removal deletes the first Proton Suite ownership manifest"
+grep -Fx 'systemctl --user disable --now proton-cli-bridge.service' "$CALL_LOG" >/dev/null ||
+  fail "removal stops its legacy Bridge service"
+grep -Fx 'systemctl --user disable --now protonmail-bridge.service' "$CALL_LOG" >/dev/null ||
+  fail "removal also stops the packaged service owned by the first manifest"
+grep -Fx 'systemctl --user daemon-reload' "$CALL_LOG" >/dev/null ||
+  fail "removal reloads the user manager after deleting its legacy unit"
+pass "Proton Suite removal accepts and cleans its first manifest format"
+
+reset_modes
+home=$(new_home preinstalled-vpn)
+PREINSTALLED_PACKAGES='proton-vpn-cli'
+run_install "$home" >/dev/null
+if grep -F $'package\tproton-vpn-cli' "$(manifest_for "$home")" >/dev/null; then
+  fail "install does not claim a pre-existing Proton VPN package"
+fi
+: >"$CALL_LOG"
+NM_LIST_STATUS=7
+NM_CONNECTIONS=$'44444444-4444-4444-4444-444444444444:pvpn-killswitch\n'
+run_remove "$home" --yes >/dev/null
+grep -Fx 'pkg-drop proton-cli-bin protonmail-bridge' "$CALL_LOG" >/dev/null ||
+  fail "removal preserves a Proton VPN package that predated the integration"
+if grep -Eq '^proton-disconnect$|^nmcli ' "$CALL_LOG"; then
+  fail "removal leaves pre-existing VPN connections and NetworkManager profiles alone"
+fi
+pass "Proton Suite removal preserves pre-existing VPN runtime state"
 
 reset_modes
 home=$(new_home preexisting-launcher)
 mkdir -p "$home/data/applications"
 printf 'user launcher\n' >"$home/data/applications/omarchy-proton-mail.desktop"
-printf 'user bridge launcher\n' >"$home/data/applications/omarchy-proton-bridge.desktop"
 PREINSTALLED_PACKAGES='proton-cli-bin proton-vpn-cli protonmail-bridge'
 run_install "$home" >/dev/null
 [[ $(cat "$home/data/applications/omarchy-proton-mail.desktop") == "user launcher" ]] ||
   fail "install keeps a pre-existing launcher byte-for-byte"
-[[ $(cat "$home/data/applications/omarchy-proton-bridge.desktop") == "user bridge launcher" ]] ||
-  fail "install keeps a pre-existing Bridge launcher byte-for-byte"
-if grep -E $'artifact\t(mail|bridge)-launcher\t' "$(manifest_for "$home")" >/dev/null; then
+if grep -F $'artifact\tmail-launcher\t' "$(manifest_for "$home")" >/dev/null; then
   fail "install does not claim pre-existing launchers"
 fi
 pass "Proton Suite install never overwrites or claims pre-existing launchers"
-
-reset_modes
-home=$(new_home preexisting-unit)
-mkdir -p "$home/config/systemd/user"
-printf 'user unit\n' >"$home/config/systemd/user/proton-cli-bridge.service"
-if run_install "$home" >"$TEST_TMP/preexisting-unit.out" 2>&1; then
-  fail "install rejects a pre-existing Bridge unit"
-fi
-[[ $(cat "$home/config/systemd/user/proton-cli-bridge.service") == "user unit" ]] ||
-  fail "install preserves a pre-existing Bridge unit"
-[[ ! -s $CALL_LOG ]] || fail "Bridge unit collision is detected before package mutation"
-pass "Proton Suite install refuses a pre-existing Bridge service boundary"
 
 reset_modes
 home=$(new_home old-cli)
@@ -330,7 +418,7 @@ if run_install "$home" >"$TEST_TMP/old-cli.out" 2>&1; then
 fi
 grep -F 'provides both VPN and Bridge command trees' "$TEST_TMP/old-cli.out" >/dev/null ||
   fail "old CLI rejection gives corrective upgrade guidance"
-[[ ! -e $home/config/systemd/user/proton-cli-bridge.service ]] || fail "old CLI rejection happens before artifact install"
+[[ ! -e $home/data/applications/omarchy-proton-mail.desktop ]] || fail "old CLI rejection happens before artifact install"
 if is_installed "$home"; then
   fail "incomplete old-CLI install is not reported as installed"
 fi
@@ -354,22 +442,44 @@ home=$(new_home modified)
 PREINSTALLED_PACKAGES='proton-cli-bin proton-vpn-cli protonmail-bridge'
 run_install "$home" >/dev/null
 printf '\nuser customization\n' >>"$home/data/applications/omarchy-proton-mail.desktop"
-printf '\nuser customization\n' >>"$home/data/applications/omarchy-proton-bridge.desktop"
-printf '\n# user customization\n' >>"$home/config/systemd/user/proton-cli-bridge.service"
 : >"$CALL_LOG"
 run_remove "$home" --yes >"$TEST_TMP/modified-remove.out" 2>&1
 [[ -f $home/data/applications/omarchy-proton-mail.desktop ]] || fail "normal removal keeps a modified managed launcher"
-[[ -f $home/data/applications/omarchy-proton-bridge.desktop ]] || fail "normal removal keeps a modified managed Bridge launcher"
-[[ -f $home/config/systemd/user/proton-cli-bridge.service ]] || fail "normal removal keeps a modified owned Bridge unit file"
 grep -F "Keeping modified Proton Suite artifact: $home/data/applications/omarchy-proton-mail.desktop" "$TEST_TMP/modified-remove.out" >/dev/null ||
   fail "normal removal reports a preserved modified launcher"
-grep -F "Keeping modified Proton Suite artifact: $home/data/applications/omarchy-proton-bridge.desktop" "$TEST_TMP/modified-remove.out" >/dev/null ||
-  fail "normal removal reports a preserved modified Bridge launcher"
-grep -F "Keeping modified Proton Suite artifact: $home/config/systemd/user/proton-cli-bridge.service" "$TEST_TMP/modified-remove.out" >/dev/null ||
-  fail "normal removal reports a preserved modified Bridge unit"
-grep -Fx 'systemctl --user disable --now proton-cli-bridge.service' "$CALL_LOG" >/dev/null ||
-  fail "normal removal stops and disables its owned unit even after file modification"
-pass "Proton Suite removal preserves modified files while stopping its owned unit"
+if grep -F 'protonmail-bridge.service' "$CALL_LOG" >/dev/null; then
+  fail "normal removal leaves a pre-existing Bridge service alone"
+fi
+pass "Proton Suite removal preserves modified managed launchers"
+
+reset_modes
+home=$(new_home bridge-stop-failure)
+run_install "$home" >/dev/null
+mkdir -p "$home/config/proton-cli"
+touch "$home/config/proton-cli/session"
+: >"$CALL_LOG"
+SYSTEMCTL_MODE=fail-packaged
+SECRET_MATCHES=1
+if run_remove "$home" --purge --yes >"$TEST_TMP/bridge-stop-failure.out" 2>&1; then
+  fail "purge aborts when the packaged Bridge service cannot be stopped"
+fi
+grep -F 'Could not stop the packaged Proton Mail Bridge user service' "$TEST_TMP/bridge-stop-failure.out" >/dev/null ||
+  fail "Bridge stop failure explains why removal was refused"
+[[ -f $home/config/proton-cli/session && -f $home/data/applications/omarchy-proton-mail.desktop && -f $(manifest_for "$home") ]] ||
+  fail "Bridge stop failure preserves Proton data, launchers, and ownership state"
+if grep -Eq '^pkg-drop |^proton-disconnect$|^nmcli connection (down|delete)|^secret-tool clear -- (application proton-cli|label Proton Mail Bridge Credentials|service Proton)' "$CALL_LOG"; then
+  fail "Bridge stop failure precedes package, credential, and network removal"
+fi
+pass "Proton Suite removal fails closed when Bridge cannot stop"
+
+: >"$CALL_LOG"
+SYSTEMCTL_MODE=inactive-packaged
+run_remove "$home" --yes >/dev/null
+grep -Fx 'systemctl --user show protonmail-bridge.service --no-pager --property=LoadState,ActiveState' "$CALL_LOG" >/dev/null ||
+  fail "removal verifies service state after a failed disable command"
+grep -Fx 'pkg-drop proton-cli-bin proton-vpn-cli protonmail-bridge' "$CALL_LOG" >/dev/null ||
+  fail "removal can continue after proving the packaged Bridge service is inactive"
+pass "Proton Suite removal tolerates only a demonstrably inactive Bridge service"
 
 reset_modes
 home=$(new_home invalid-manifest)

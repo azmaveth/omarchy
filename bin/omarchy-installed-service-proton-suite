@@ -10,7 +10,7 @@ MANIFEST="$STATE_HOME/omarchy/proton-suite/manifest"
 
 valid_artifact() {
   case "$1" in
-  bridge-unit | mail-launcher | bridge-launcher | calendar-launcher | pass-launcher | drive-launcher | vpn-launcher) return 0 ;;
+  bridge-unit | bridge-launcher | mail-launcher | calendar-launcher | pass-launcher | drive-launcher | vpn-launcher) return 0 ;;
   *) return 1 ;;
   esac
 }

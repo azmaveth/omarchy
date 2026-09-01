@@ -10,7 +10,6 @@ const menu = requireFromRoot('shell/plugins/menu/MenuModel.js')
 const menuQml = fs.readFileSync(path.join(root, 'shell/plugins/menu/Menu.qml'), 'utf8')
 const defaultMenuJsonc = fs.readFileSync(path.join(root, 'default/omarchy/omarchy-menu.jsonc'), 'utf8')
 const protonVpnLauncher = fs.readFileSync(path.join(root, 'bin/omarchy-launch-proton-vpn'), 'utf8')
-const protonBridgeLauncher = fs.readFileSync(path.join(root, 'bin/omarchy-launch-proton-bridge'), 'utf8')
 
 const parsed = menu.parseMenuJsonc(`
 {
@@ -325,22 +324,6 @@ assert(
 assert(
   protonVpnLauncher.includes('omarchy-launch-floating-terminal-with-presentation "proton vpn connections get"'),
   'Proton VPN launcher shows suite-reported status through the standard terminal presentation'
-)
-assert(
-  protonBridgeLauncher.includes('timeout 15s proton bridge service get --help')
-    && protonBridgeLauncher.includes('$bridge_help != *"proton bridge service get [flags]"*'),
-  'Proton Bridge launcher requires exact Bridge leaf help with a bounded probe'
-)
-assert(
-  protonBridgeLauncher.includes('Proton Suite is not available.')
-    && protonBridgeLauncher.includes('omarchy install service proton suite')
-    && protonBridgeLauncher.includes('Update proton-cli-bin')
-    && (protonBridgeLauncher.match(/echo .* >&2\s*\n\s*exit 1/g) || []).length === 2,
-  'Proton Bridge launcher fails with corrective guidance when the suite CLI is missing or too old'
-)
-assert(
-  protonBridgeLauncher.includes('omarchy-launch-floating-terminal-with-presentation "proton bridge service get"'),
-  'Proton Bridge launcher shows suite-reported status through the standard terminal presentation'
 )
 assertDeepEqual(
   defaultItems
@@ -733,39 +716,6 @@ vpn_leaf_help=$'Show the current VPN connection\n\nUsage:\n  proton vpn connecti
 PROTON_HELP_FIXTURE="$vpn_leaf_help" PROTON_LAUNCH_LOG="$proton_fixture_dir/launch.log" PATH="$proton_fixture_dir:/usr/bin" "$ROOT/bin/omarchy-launch-proton-vpn"
 [[ $(<"$proton_fixture_dir/launch.log") == "proton vpn connections get" ]] || fail "Proton VPN launcher accepts VPN leaf help"
 pass "Proton VPN launcher accepts VPN leaf help"
-
-rm -f "$proton_fixture_dir/launch.log"
-if PROTON_PRESENT=false PROTON_LAUNCH_LOG="$proton_fixture_dir/launch.log" PATH="$proton_fixture_dir:/usr/bin" "$ROOT/bin/omarchy-launch-proton-bridge" 2>"$proton_fixture_dir/error.log"; then
-  fail "Proton Bridge launcher reports a missing suite CLI"
-fi
-[[ ! -e $proton_fixture_dir/launch.log ]] || fail "Proton Bridge launcher reports a missing suite CLI" "launcher ran without the suite CLI"
-grep -q 'omarchy install service proton suite' "$proton_fixture_dir/error.log" || fail "Proton Bridge launcher reports a missing suite CLI" "corrective install guidance was missing"
-pass "Proton Bridge launcher reports a missing suite CLI"
-
-if PROTON_TIMEOUT=true PROTON_LAUNCH_LOG="$proton_fixture_dir/launch.log" PATH="$proton_fixture_dir:/usr/bin" "$ROOT/bin/omarchy-launch-proton-bridge" 2>"$proton_fixture_dir/error.log"; then
-  fail "Proton Bridge launcher bounds a stalled capability probe"
-fi
-[[ ! -e $proton_fixture_dir/launch.log ]] || fail "Proton Bridge launcher bounds a stalled capability probe" "launcher ran despite the timed-out probe"
-grep -q 'Update proton-cli-bin' "$proton_fixture_dir/error.log" || fail "Proton Bridge launcher bounds a stalled capability probe" "corrective update guidance was missing"
-pass "Proton Bridge launcher bounds a stalled capability probe"
-
-if PROTON_HELP_FIXTURE="$stale_proton_help" PROTON_LAUNCH_LOG="$proton_fixture_dir/launch.log" PATH="$proton_fixture_dir:/usr/bin" "$ROOT/bin/omarchy-launch-proton-bridge" 2>"$proton_fixture_dir/error.log"; then
-  fail "Proton Bridge launcher rejects stale root help"
-fi
-[[ ! -e $proton_fixture_dir/launch.log ]] || fail "Proton Bridge launcher rejects stale root help" "launcher ran despite the missing Bridge leaf"
-grep -q 'Update proton-cli-bin' "$proton_fixture_dir/error.log" || fail "Proton Bridge launcher rejects stale root help" "corrective update guidance was missing"
-pass "Proton Bridge launcher rejects stale root help"
-
-if PROTON_HELP_FIXTURE="$vpn_leaf_help" PROTON_LAUNCH_LOG="$proton_fixture_dir/launch.log" PATH="$proton_fixture_dir:/usr/bin" "$ROOT/bin/omarchy-launch-proton-bridge" 2>"$proton_fixture_dir/error.log"; then
-  fail "Proton Bridge launcher rejects a CLI without Bridge support"
-fi
-[[ ! -e $proton_fixture_dir/launch.log ]] || fail "Proton Bridge launcher rejects a CLI without Bridge support" "launcher ran with VPN-only help"
-pass "Proton Bridge launcher rejects a CLI without Bridge support"
-
-bridge_leaf_help=$'Show the Proton Mail Bridge service\n\nUsage:\n  proton bridge service get [flags]'
-PROTON_HELP_FIXTURE="$bridge_leaf_help" PROTON_LAUNCH_LOG="$proton_fixture_dir/launch.log" PATH="$proton_fixture_dir:/usr/bin" "$ROOT/bin/omarchy-launch-proton-bridge"
-[[ $(<"$proton_fixture_dir/launch.log") == "proton bridge service get" ]] || fail "Proton Bridge launcher accepts Bridge leaf help"
-pass "Proton Bridge launcher accepts Bridge leaf help"
 
 font_charset=$(fc-query --format='%{charset}' "$ROOT/default/fonts/omarchy/omarchy.ttf")
 [[ $font_charset == *"e900-e909"* ]] || fail "Omarchy icon font includes every custom menu glyph"

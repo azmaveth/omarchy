@@ -5,9 +5,10 @@
 
 set -euo pipefail
 
-PACKAGES=(proton-cli-bin proton-vpn-cli protonmail-bridge gnome-keyring libsecret)
+PACKAGES=(proton-cli-bin proton-vpn-cli protonmail-bridge)
 OWNABLE_PACKAGES=(proton-cli-bin proton-vpn-cli protonmail-bridge)
-ARTIFACT_IDS=(bridge-unit mail-launcher bridge-launcher calendar-launcher pass-launcher drive-launcher vpn-launcher)
+ARTIFACT_IDS=(mail-launcher calendar-launcher pass-launcher drive-launcher vpn-launcher)
+LEGACY_ARTIFACT_IDS=(bridge-unit bridge-launcher)
 
 normalize_user_root() {
   local root
@@ -45,39 +46,11 @@ artifact_path() {
 }
 
 artifact_mode() {
-  if [[ $1 == "bridge-unit" ]]; then
-    printf '0644\n'
-  else
-    printf '0755\n'
-  fi
+  printf '0755\n'
 }
 
 artifact_content() {
   case "$1" in
-  bridge-unit)
-    cat <<'EOF'
-[Unit]
-Description=Proton Mail Bridge for proton-cli
-After=network.target
-
-[Service]
-Type=simple
-ExecStart=/usr/bin/protonmail-bridge-core --noninteractive
-Restart=always
-KillMode=process
-PrivateTmp=true
-ProtectSystem=full
-NoNewPrivileges=true
-ProtectControlGroups=true
-ProtectKernelTunables=true
-RestrictNamespaces=true
-RestrictRealtime=true
-SystemCallArchitectures=native
-
-[Install]
-WantedBy=default.target
-EOF
-    ;;
   mail-launcher)
     cat <<'EOF'
 [Desktop Entry]
@@ -88,20 +61,6 @@ Exec=omarchy-launch-webapp https://mail.proton.me/
 Terminal=false
 Type=Application
 Icon=mail-unread
-StartupNotify=true
-Categories=Network;Email;
-EOF
-    ;;
-  bridge-launcher)
-    cat <<'EOF'
-[Desktop Entry]
-Version=1.0
-Name=Proton Mail Bridge
-Comment=Show Proton Mail Bridge service status
-Exec=omarchy-launch-proton-bridge
-Terminal=false
-Type=Application
-Icon=network-server
 StartupNotify=true
 Categories=Network;Email;
 EOF
@@ -263,10 +222,6 @@ preflight_artifacts() {
     [[ -e $path || -L $path ]] || continue
     recorded=${OWNED_ARTIFACT_HASH[$id]:-}
     if [[ -z $recorded ]]; then
-      if [[ $id == "bridge-unit" ]]; then
-        echo "Refusing to replace pre-existing Bridge unit: $path" >&2
-        exit 1
-      fi
       SKIPPED_ARTIFACT[$id]=1
       echo "Keeping pre-existing launcher: $path"
       continue
@@ -281,6 +236,71 @@ preflight_artifacts() {
       exit 1
     fi
   done
+}
+
+unit_is_inactive_or_missing() {
+  local unit=$1 state key value load_state= active_state=
+
+  if ! state=$(systemctl --user show "$unit" --no-pager --property=LoadState,ActiveState 2>/dev/null); then
+    return 1
+  fi
+  while IFS='=' read -r key value; do
+    case "$key" in
+    LoadState) load_state=$value ;;
+    ActiveState) active_state=$value ;;
+    esac
+  done <<<"$state"
+  [[ -n $load_state && $active_state == "inactive" ]]
+}
+
+stop_user_unit() {
+  local unit=$1 description=$2
+
+  if systemctl --user disable --now "$unit" >/dev/null 2>&1; then
+    return 0
+  fi
+  if unit_is_inactive_or_missing "$unit"; then
+    return 0
+  fi
+  echo "Could not stop $description; refusing to continue the Proton Suite upgrade." >&2
+  return 1
+}
+
+legacy_artifact_matches_manifest() {
+  local id=$1 path actual
+
+  path=$(artifact_path "$id")
+  [[ -f $path && ! -L $path ]] || return 1
+  actual=$(sha256sum "$path" | cut -d' ' -f1)
+  [[ $actual == "${OWNED_ARTIFACT_HASH[$id]}" ]]
+}
+
+migrate_legacy_artifacts() {
+  local id path reload_units=false
+
+  for id in "${LEGACY_ARTIFACT_IDS[@]}"; do
+    [[ -n ${OWNED_ARTIFACT_HASH[$id]:-} ]] || continue
+    path=$(artifact_path "$id")
+
+    if [[ $id == "bridge-unit" ]]; then
+      stop_user_unit proton-cli-bridge.service "the legacy Proton Mail Bridge user service"
+      reload_units=true
+    fi
+
+    if [[ ! -e $path && ! -L $path ]]; then
+      :
+    elif legacy_artifact_matches_manifest "$id"; then
+      rm -f -- "$path"
+    else
+      echo "Keeping modified legacy Proton Suite artifact: $path" >&2
+    fi
+    unset 'OWNED_ARTIFACT_HASH[$id]'
+  done
+
+  if $reload_units && ! systemctl --user daemon-reload; then
+    echo "Could not reload the systemd user manager after removing the legacy Bridge unit." >&2
+    return 1
+  fi
 }
 
 verify_proton_capabilities() {
@@ -327,6 +347,7 @@ install_artifact() {
 
 load_manifest
 preflight_artifacts
+migrate_legacy_artifacts
 
 for package in "${OWNABLE_PACKAGES[@]}"; do
   if [[ -z ${OWNED_PACKAGE[$package]:-} ]] && ! omarchy-pkg-present "$package"; then
@@ -347,7 +368,6 @@ for artifact in "${ARTIFACT_IDS[@]}"; do
   install_artifact "$artifact"
 done
 
-systemctl --user daemon-reload
 if omarchy-cmd-present update-desktop-database; then
   update-desktop-database "$DATA_HOME/applications" >/dev/null 2>&1 || true
 fi
@@ -356,4 +376,4 @@ MANIFEST_STATUS=installed
 write_manifest
 
 echo ""
-echo "Proton Suite has been installed. Bridge remains disabled until you configure an account and enable it explicitly."
+echo "Proton Suite has been installed. Proton Mail Bridge's packaged service remains disabled until you configure an account and enable it explicitly."
